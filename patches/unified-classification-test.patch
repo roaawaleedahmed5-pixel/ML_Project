@@ -1,0 +1,419 @@
+From f5c9eabe30275b17cd5aaded394c02a9948ed7ad Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 18 Dec 2026 14:01:08 +0200
+Subject: [PATCH] Integrate frozen Decision Trees into coordinated
+ classification holdout evaluation
+
+---
+ .gitignore                                |   3 +
+ docs/classification_milestone2.md         |  32 ++-
+ docs/classification_milestone2_results.md |   4 +-
+ src/classification/evaluate_frozen.py     | 248 ++++++++++++++++++----
+ tests/test_unified_classification_test.py |  53 +++++
+ 5 files changed, 298 insertions(+), 42 deletions(-)
+ create mode 100644 tests/test_unified_classification_test.py
+
+diff --git a/.gitignore b/.gitignore
+index 82bec0a..3abab92 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -10,3 +10,6 @@ __pycache__/
+ artifacts/**/*.joblib
+ artifacts/**/*.pkl
+ artifacts/**/*.pickle
++
++# Local proof for regenerated frozen Decision Tree artifacts.
++artifacts/classification/milestone2_shared/tree_refit_manifest.json
+diff --git a/docs/classification_milestone2.md b/docs/classification_milestone2.md
+index 2cb32db..0678c20 100644
+--- a/docs/classification_milestone2.md
++++ b/docs/classification_milestone2.md
+@@ -62,10 +62,38 @@ For reproducibility of the search procedure, the training commands are `src.clas
+ 
+ ## 5. Reserved test — coordinate with Member 3
+ 
+-The six Member 2 settings are fixed; team-wide selection, including Decision Tree, is still pending. When the team approves the freeze and evaluation protocol, use the shared evaluation backend or:
++The six Member 2 settings and the two Decision Tree settings are fixed. The recorded
++five-fold mean F1 of tuned Random Forest (0.818559) exceeds the tuned Decision Tree
++(0.796147) and all other configurations, so Random Forest is the team candidate
++under the agreed validation rule. Team approval is required before opening the test.
++
++On the machine with the six verified Member 2 artifacts, prepare both frozen trees
++(without a new search or any test access):
++
++```powershell
++& $py -m src.classification.evaluate_frozen --prepare-trees
++```
++
++This replays the two tree configurations on the five historical folds, checks
++predictions and scores against the committed records, and refits both on the
++development set. It writes a local artifact manifest, leaving the teammate's
++original results intact. If the six Member 2 artifacts are absent, use the
++refit command in section 4 first.
++
++Once Member 3 confirms the team freeze, run once:
+ 
+ ```powershell
+ & $py -m src.classification.evaluate_frozen --confirm-final-test --selected rf_tuned
+ ```
+ 
+-Do not run during development or use test scores to tune models. The evaluator requires a successful refit manifest and matching local artifact hashes, and refuses an existing final-test output directory. The outer split groups complete source rows, not selected inputs; the final evaluation reports selected-predictor overlap without silently changing the shared holdout. The booking-time snapshot assumption remains unverified.
++The evaluator verifies all eight artifacts and their provenance, checks that
++the selected model has the highest frozen validation F1, then opens the reserved
++15,833-row test split. It writes test metrics, per-model predictions, confusion
++matrices, ROC and precision-recall curves, a validation-versus-test F1 chart,
++and a predictor-overlap audit under
++`outputs/classification/milestone2_shared/final_test/`. The selected model
++remains fixed regardless of test ranking. Do not tune or repeat test evaluation;
++the evaluator refuses an existing final-test directory (including partial runs).
++The outer split groups complete source rows, not selected inputs; overlap is
++reported without silently changing the holdout. The booking-time snapshot
++assumption remains unverified. No final test results are claimed until execution.
+diff --git a/docs/classification_milestone2_results.md b/docs/classification_milestone2_results.md
+index af49867..c402198 100644
+--- a/docs/classification_milestone2_results.md
++++ b/docs/classification_milestone2_results.md
+@@ -155,7 +155,7 @@ LDA uses within-class dispersion and between-class separation to find a discrimi
+ 
+ RF tuned is the proposed Member 2 classifier for team comparison under the fixed F1 criterion. The tuned LR is the fastest measured full-development refit and a useful interpretable linear baseline. PCA and LDA show that representation compression can preserve most of the LR predictive performance, but neither improved F1 or measured full-pipeline fit time. PCA offers a performance/compression trade-off, while LDA offers extreme compression with a greater recall/precision trade-off.
+ 
+-The same CV folds are used for hyperparameter selection and reported tuned CV evaluation, so results may be optimistically biased and are not independent test estimates. Fold SD is descriptive; no statistical significance claim is made. The data represent one hotel dataset and historical snapshots are not verified. Duplicate-selected-feature overlap in the reserved outer test is not yet quantified. All 23 raw predictors remain necessary; model input dimensions are not raw feature selection. No new encoding, threshold, inference speed, calibration or additional models were tested. Do not claim a team-wide winner before the Decision Tree comparison and final coordinated holdout evaluation.
++The same CV folds are used for hyperparameter selection and reported tuned CV evaluation, so results may be optimistically biased and are not independent test estimates. Fold SD is descriptive; no statistical significance claim is made. The data represent one hotel dataset and historical snapshots are not verified. Duplicate-selected-feature overlap in the reserved outer test is not yet quantified. All 23 raw predictors remain necessary; model input dimensions are not raw feature selection. No new encoding, threshold, inference speed, calibration or additional models were tested. The separate team comparison now records the Decision Tree results; the candidate must be chosen by validation before the coordinated holdout evaluation.
+ 
+ ## 7. Evidence, reproducibility and handoff
+ 
+@@ -172,4 +172,4 @@ Evidence index (relative links work in the repository):
+ 
+ ### Remaining team actions
+ 
+-Member 3 should confirm the candidate selection and shared test protocol, reproduce or obtain the locally saved frozen pipelines, and compare the Decision Tree alongside these models. Only then open the reserved test set using an agreed evaluation backend. Local fitted models are ignored by Git; the code and settings are committed, and the artifacts must be regenerated if absent. Do not select or tune using final test outcomes. The final-evaluation command requires the verified refit manifest and matching local artifact hashes; it has not been executed.
++The subsequent Decision Tree results have mean CV F1 of 0.769430 (baseline) and 0.796147 (tuned), below tuned RF (0.818559). Member 3 should confirm this validation-based candidate selection and shared test protocol. The unified eight-model evaluator is documented in [the evaluation workflow](classification_milestone2.md#5-reserved-test--coordinate-with-member-3). Local fitted models are ignored by Git; the code and settings are committed, and the artifacts must be regenerated if absent. Do not select or tune using final test outcomes. The final-evaluation command requires the verified refit manifest and matching local artifact hashes; it has not been executed.
+diff --git a/src/classification/evaluate_frozen.py b/src/classification/evaluate_frozen.py
+index fed7924..b34ef5f 100644
+--- a/src/classification/evaluate_frozen.py
++++ b/src/classification/evaluate_frozen.py
+@@ -1,52 +1,224 @@
+-"""Explicit final holdout evaluation for Member 3 after team freeze; NOT for tuning."""
++"""Prepare frozen trees or evaluate all eight classifiers once after team approval."""
+ import argparse
++import hashlib
++import json
++
+ import joblib
++import numpy as np
+ import pandas as pd
+-from src.classification.experiment_utils import ROOT,artifact_dir,score,plot_oof,json_write,load_development
++from sklearn.base import clone
++from sklearn.metrics import f1_score
++
++from src.classification.experiment_utils import (
++    ROOT, DATA, OLD, EXPECTED_RAW_HASH, EXPECTED_FOLD_HASH, artifact_dir,
++    score, plot_oof, json_write, load_development, positive_prob, text_hash,
++)
+ from src.classification.model_pipelines import BookingCleanup
+-from src.preprocessing.classification.preprocessing import PREDICTOR_COLUMNS,TARGET_COLUMN
++from src.preprocessing.classification.preprocessing import PREDICTOR_COLUMNS, TARGET_COLUMN
++from src.classification.refit_frozen import (
++    EXPERIMENTS, candidates, file_hash, pinned_versions, verify_refit_manifest,
++)
++from src.classification.train_decision_tree import build_tree_pipeline, verify_raw_inference
+ 
+-from src.classification.refit_frozen import EXPERIMENTS, verify_refit_manifest
++BASE = ROOT / "outputs/classification/milestone2_shared"
++TREE = BASE / "decision_tree"
++TREES = {"dt_baseline": "baseline", "dt_tuned": "tuned"}
++ALL_MODELS = (*EXPERIMENTS, *TREES)
+ 
+ 
+-def main():
+-    p=argparse.ArgumentParser(description=__doc__)
+-    p.add_argument('--confirm-final-test',action='store_true',required=True)
+-    p.add_argument('--selected',choices=EXPERIMENTS,required=True,help='Member 2 candidate selected by CV before opening holdout.')
+-    args=p.parse_args()
+-    base=ROOT/'outputs/classification/milestone2_shared'
+-    dest=base/'final_test'
++def read_json(path):
++    return json.loads(path.read_text(encoding="utf-8"))
++
++
++def matches_text_hash(path, expected):
++    """The teammate's manifest used raw bytes; allow only LF/CRLF conversion."""
++    normalized = path.read_text(encoding="utf-8")
++    return expected in {
++        hashlib.sha256(normalized.replace("\n", ending).encode("utf-8")).hexdigest()
++        for ending in ("\n", "\r\n")
++    }
++
++
++def tree_candidates(versions):
++    run = read_json(TREE / "run_manifest.json")
++    if (run["status"] != "complete" or run["test_data_used"] is not False
++            or run["tuning_candidates"] != 24 or run["folds"] != 5
++            or run["packages"] != versions):
++        raise RuntimeError("Decision Tree full-search provenance is incompatible.")
++    for path, expected in run["source_sha256"].items():
++        if not matches_text_hash(ROOT / path, expected):
++            raise RuntimeError(f"Decision Tree source changed: {path}")
++    for path, key in ((DATA, "data_sha256"), (OLD / "cv_fold_assignments.csv", "historical_fold_sha256"),
++                      (ROOT / "requirements.txt", "requirements_sha256")):
++        if not matches_text_hash(path, run[key]):
++            raise RuntimeError(f"Decision Tree input changed: {path}")
++    params = read_json(TREE / "best_parameters.json")
++    records = {}
++    for key, status in TREES.items():
++        meta = read_json(TREE / status / "metadata.json")
++        model_params = params[status]["model_parameters"]
++        if (meta["data_hash"] != EXPECTED_RAW_HASH or meta["fold_hash"] != EXPECTED_FOLD_HASH
++                or meta["model_params"] != model_params):
++            raise RuntimeError(f"Decision Tree frozen configuration mismatch: {key}")
++        f1 = float(meta["summary"]["val_f1_mean"])
++        if status == "tuned" and not np.isclose(f1, run["selection_cv_f1"], rtol=0, atol=1e-12):
++            raise RuntimeError("Decision Tree tuned F1 differs from search winner")
++        records[key] = {"params": model_params, "validation_f1": f1,
++                        "oof_sha256": text_hash(TREE / status / "oof_predictions.csv")}
++    return records
++
++
++def tree_provenance(versions):
++    return {"versions": versions, "candidates": tree_candidates(versions),
++            "development_sha256": text_hash(DATA), "fold_sha256": text_hash(OLD / "cv_fold_assignments.csv"),
++            "tree_run_sha256": text_hash(TREE / "run_manifest.json"),
++            "evaluator_sha256": text_hash(ROOT / "src/classification/evaluate_frozen.py")}
++
++
++def tree_manifest_path():
++    return artifact_dir(False) / "tree_refit_manifest.json"
++
++
++def prepare_trees():
++    """Replay frozen settings only, preserving original search and result files."""
++    versions = pinned_versions()
++    provenance = tree_provenance(versions)
++    X, y, cv, folds = load_development()
++    dest = artifact_dir(False)
++    dest.mkdir(parents=True, exist_ok=True)
++    manifest_path = tree_manifest_path()
++    manifest_path.unlink(missing_ok=True)
++    artifacts = {}
++    for key, record in provenance["candidates"].items():
++        old = pd.read_csv(TREE / TREES[key] / "oof_predictions.csv")
++        if not (np.array_equal(old.row_index, np.arange(len(X)))
++                and np.array_equal(old.actual, y) and np.array_equal(old.fold, folds)):
++            raise RuntimeError(f"Historical Decision Tree row alignment differs: {key}")
++        est = build_tree_pipeline().set_params(**{f"model__{k}": v for k, v in record["params"].items()})
++        scores, predicted, prob = [], np.full(len(X), -1), np.full(len(X), np.nan)
++        for i, (tr, va) in enumerate(cv):
++            fitted = clone(est).fit(X.iloc[tr], y[tr])
++            predicted[va] = fitted.predict(X.iloc[va])
++            prob[va] = positive_prob(fitted, X.iloc[va])
++            scores.append(float(f1_score(y[va], predicted[va])))
++            print(f"{key} fold {i+1}: F1={scores[-1]:.6f}", flush=True)
++        if (not np.array_equal(predicted, old.predicted)
++                or not np.allclose(prob, old.probability_canceled, rtol=0, atol=1e-7)
++                or not np.isclose(np.mean(scores), record["validation_f1"], rtol=0, atol=1e-12)):
++            raise RuntimeError(f"{key}: Decision Tree replay differs; stop and investigate, do not tune.")
++        path = dest / f"{key}.joblib"
++        temp = path.with_suffix(".tmp.joblib")
++        fitted = clone(est).fit(X, y)
++        joblib.dump(fitted, temp, compress=3)
++        reloaded = joblib.load(temp)
++        np.testing.assert_array_equal(fitted.predict(X.iloc[:25]), reloaded.predict(X.iloc[:25]))
++        np.testing.assert_allclose(positive_prob(fitted, X.iloc[:25]), positive_prob(reloaded, X.iloc[:25]),
++                                   rtol=0, atol=1e-12)
++        checks = verify_raw_inference(temp, X)
++        temp.replace(path)
++        artifacts[key] = {"sha256": file_hash(path), "inference_checks": checks, "fold_f1": scores,
++                          "max_probability_difference": float(np.max(np.abs(prob - old.probability_canceled)))}
++    json_write(manifest_path, {"status": "PASS", "test_data_used": False,
++                               "provenance": provenance, "artifacts": artifacts})
++    print("Both frozen trees replayed and refitted. No search or test data used.")
++
++
++def verify_trees(versions):
++    manifest = read_json(tree_manifest_path())
++    if (manifest["status"] != "PASS" or manifest["test_data_used"] is not False
++            or manifest["provenance"] != tree_provenance(versions)
++            or set(manifest["artifacts"]) != set(TREES)):
++        raise RuntimeError("Tree refit manifest is stale. Run --prepare-trees.")
++    for key, artifact in manifest["artifacts"].items():
++        if file_hash(artifact_dir(False) / f"{key}.joblib") != artifact["sha256"]:
++            raise RuntimeError(f"Tree artifact hash mismatch: {key}")
++    return manifest
++
++
++def validation_scores(versions):
++    return {key: float(item["validation_f1"]) for key, item in
++            (candidates() | tree_candidates(versions)).items()}
++
++
++def evaluate(selected):
++    dest = BASE / "final_test"
+     if dest.exists() or (ROOT / "outputs/classification/milestone2/final_test").exists():
+-        raise SystemExit('Final test directory already exists. Do not repeat test-driven selection.')
+-    # Require the compatible, verified six-artifact refit manifest before opening holdout.
+-    verify_refit_manifest()
++        raise SystemExit("Final test directory already exists. Do not repeat test-driven selection.")
++    six = verify_refit_manifest()
++    trees = verify_trees(six["versions"])
++    validation = validation_scores(six["versions"])
++    if selected != max(validation, key=validation.get):
++        raise SystemExit("Selected classifier must have the highest frozen validation F1.")
+     train, _, _, _ = load_development()
++    models = {key: joblib.load(artifact_dir(False) / f"{key}.joblib") for key in ALL_MODELS}
++    # Nothing above reads the reserved test set. Record the freeze before opening it.
+     dest.mkdir(parents=True)
+-    json_write(dest/'freeze_manifest.json',{'selected_member2_candidate':args.selected,'evaluated':list(EXPERIMENTS),
+-        'selection_basis':'development CV before holdout','threshold':0.5,'note':'Member 3 coordinates team-wide selection; not necessarily deployed model.'})
+-    raw=pd.read_csv(ROOT/'data/preprocessed/test.csv',dtype=str,keep_default_na=False)
+-    X=raw[PREDICTOR_COLUMNS]
+-    y=pd.to_numeric(raw[TARGET_COLUMN],errors='raise').to_numpy(dtype=int)
+-    test=BookingCleanup().fit_transform(X)
+-    train=train.assign(Children=train.Children.fillna(0))
+-    test=test.assign(Children=test.Children.fillna(0))
+-    # Outer split groups complete rows; identical selected inputs may still cross it.
+-    seen=train.drop_duplicates().assign(_seen=1)
+-    overlap=test.merge(seen,how='left',on=PREDICTOR_COLUMNS)['_seen'].notna()
+-    json_write(dest/'overlap_audit.json',{'test_rows':len(test),'test_rows_matching_development_predictors':int(overlap.sum()),
+-        'fraction':float(overlap.mean()),'note':'Predictor overlap is a limitation of fixed shared outer split; no rows removed.'})
+-    rows=[]
+-    for key in EXPERIMENTS:
+-        model=joblib.load(artifact_dir(False)/f'{key}.joblib')
+-        m,pred,prob=score(model,X,y)
+-        folder=dest/key
++    json_write(dest / "freeze_manifest.json", {
++        "selected_team_classifier": selected, "evaluated": list(ALL_MODELS),
++        "selection_basis": "Highest mean cancellation-class F1 on frozen development CV",
++        "decision_rule": "estimator.predict (default threshold, no tuning)", "validation_f1": validation,
++        "artifact_sha256": {k: v["sha256"] for k, v in (six["artifacts"] | trees["artifacts"]).items()},
++        "status": "evaluation_started",
++    })
++    raw = pd.read_csv(ROOT / "data/preprocessed/test.csv", dtype=str, keep_default_na=False)
++    X, y = raw[PREDICTOR_COLUMNS], pd.to_numeric(raw[TARGET_COLUMN], errors="raise").to_numpy()
++    if len(X) != 15833 or set(y) != {0, 1}:
++        raise RuntimeError("Unexpected reserved test population.")
++    test = BookingCleanup().fit_transform(X)
++    # Training-only median; the frozen pipelines perform their own preprocessing.
++    median = train.Children.median()
++    train = train.assign(Children=train.Children.fillna(median))
++    test = test.assign(Children=test.Children.fillna(median))
++    seen = train.drop_duplicates().assign(_seen=1)
++    overlap = test.merge(seen, how="left", on=PREDICTOR_COLUMNS)["_seen"].notna()
++    json_write(dest / "overlap_audit.json", {
++        "test_rows": len(test), "test_rows_matching_development_predictors": int(overlap.sum()),
++        "fraction": float(overlap.mean()), "note": "Fixed outer split limitation; no rows removed."
++    })
++    rows = []
++    for key, model in models.items():
++        m, pred, prob = score(model, X, y)
++        folder = dest / key
+         folder.mkdir()
+-        plot_oof(y,pred,prob,folder,key+' final test')
+-        pd.DataFrame({'actual':y,'predicted':pred,'probability_canceled':prob}).to_csv(folder/'predictions.csv',index=False)
+-        rows.append({'experiment':key,'preselected_member2_candidate':key==args.selected,**m})
+-    table=pd.DataFrame(rows)
+-    table.to_csv(dest/'test_metrics.csv',index=False)
++        plot_oof(y, pred, prob, folder, key + " final test")
++        pd.DataFrame({"actual": y, "predicted": pred, "probability_canceled": prob}).to_csv(
++            folder / "predictions.csv", index=False)
++        rows.append({"experiment": key, "preselected_team_classifier": key == selected,
++                     "validation_f1": validation[key], "test_minus_validation_f1": m["f1"] - validation[key], **m})
++    table = pd.DataFrame(rows)
++    table.to_csv(dest / "test_metrics.csv", index=False)
++    import matplotlib.pyplot as plt
++    fig, ax = plt.subplots(figsize=(10, 5), layout="constrained")
++    x = np.arange(len(table))
++    ax.bar(x - .2, table.validation_f1, .4, label="Mean development CV")
++    ax.bar(x + .2, table.f1, .4, label="Reserved test")
++    ax.set(xticks=x, xticklabels=table.experiment, ylim=(0, 1), ylabel="Cancellation-class F1",
++           title="Frozen classification configurations: validation vs test")
++    ax.legend()
++    fig.savefig(dest / "validation_vs_test_f1.png", dpi=160)
++    plt.close(fig)
++    freeze = read_json(dest / "freeze_manifest.json")
++    freeze.update(status="complete", test_rows=len(X))
++    json_write(dest / "freeze_manifest.json", freeze)
+     print(table.to_string(index=False))
+ 
+-if __name__=='__main__':
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    mode = parser.add_mutually_exclusive_group(required=True)
++    mode.add_argument("--prepare-trees", action="store_true", help="Replay/refit both frozen trees; no test access.")
++    mode.add_argument("--confirm-final-test", action="store_true", help="Confirm team approval of one-time holdout evaluation.")
++    parser.add_argument("--selected", choices=ALL_MODELS, help="Preselected team classifier based on CV.")
++    args = parser.parse_args()
++    if args.prepare_trees:
++        if args.selected:
++            parser.error("--selected is for final evaluation only")
++        prepare_trees()
++    else:
++        if not args.selected:
++            parser.error("--selected is required with --confirm-final-test")
++        evaluate(args.selected)
++
++
++if __name__ == "__main__":
+     main()
+diff --git a/tests/test_unified_classification_test.py b/tests/test_unified_classification_test.py
+new file mode 100644
+index 0000000..7bf3acb
+--- /dev/null
++++ b/tests/test_unified_classification_test.py
+@@ -0,0 +1,53 @@
++"""Development-only verification of the eight-model holdout gate."""
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest.mock import patch
++
++from src.classification import evaluate_frozen as final
++
++
++class UnifiedEvaluationTests(unittest.TestCase):
++    def test_recorded_validation_selection(self):
++        versions = final.read_json(final.TREE / "run_manifest.json")["packages"]
++        scores = final.validation_scores(versions)
++        self.assertEqual(set(scores), set(final.ALL_MODELS))
++        self.assertEqual(len(scores), 8)
++        self.assertEqual(max(scores, key=scores.get), "rf_tuned")
++        self.assertAlmostEqual(scores["dt_tuned"], 0.7961465963589317)
++
++    def test_missing_tree_proof_stops_before_test(self):
++        with TemporaryDirectory() as directory:
++            base = Path(directory)
++            with (patch.object(final, "BASE", base),
++                  patch.object(final, "verify_refit_manifest", return_value={"versions": {}}),
++                  patch.object(final, "verify_trees", side_effect=RuntimeError("Missing tree proof")),
++                  patch.object(final.pd, "read_csv", side_effect=AssertionError("CSV opened"))):
++                with self.assertRaisesRegex(RuntimeError, "Missing tree proof"):
++                    final.evaluate("rf_tuned")
++                self.assertFalse((base / "final_test").exists())
++
++    def test_wrong_selection_stops_before_test(self):
++        with TemporaryDirectory() as directory:
++            base = Path(directory)
++            with (patch.object(final, "BASE", base),
++                  patch.object(final, "verify_refit_manifest", return_value={"versions": {}}),
++                  patch.object(final, "verify_trees"),
++                  patch.object(final, "validation_scores", return_value={"rf_tuned": .82, "dt_tuned": .80}),
++                  patch.object(final.pd, "read_csv", side_effect=AssertionError("CSV opened"))):
++                with self.assertRaisesRegex(SystemExit, "highest frozen validation"):
++                    final.evaluate("dt_tuned")
++                self.assertFalse((base / "final_test").exists())
++
++    def test_existing_final_directory_blocks_repeat(self):
++        with TemporaryDirectory() as directory:
++            base = Path(directory)
++            (base / "final_test").mkdir()
++            with (patch.object(final, "BASE", base),
++                  patch.object(final, "verify_refit_manifest", side_effect=AssertionError("Gate repeated"))):
++                with self.assertRaisesRegex(SystemExit, "already exists"):
++                    final.evaluate("rf_tuned")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.56.1
+
